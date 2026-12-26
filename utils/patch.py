@@ -167,6 +167,7 @@ def main() -> None:
         if not Path(path).is_file():
             exit("ERROR: File not found: '%s'!" % path)
 
+    original_size = Path(args.input).stat().st_size
     lk = LkImage(args.input)
     config = DeviceConfig(args.config)
     device = Path(args.config).name.removesuffix('_defconfig')
@@ -302,6 +303,19 @@ def main() -> None:
         )
 
     lk._rebuild_contents()
+
+    # Rebuilding the partition list drops the trailing zero padding from the
+    # original partition image. Flashing tools and the preloader expect the
+    # output to keep the stock image size, so restore that padding.
+    if len(lk.contents) < original_size:
+        padding = original_size - len(lk.contents)
+        print('Padding image with %d trailing byte(s) to match stock size %d'
+              % (padding, original_size))
+        lk.contents.extend(b'\x00' * padding)
+    elif len(lk.contents) > original_size:
+        print('Warning: patched image (%d bytes) exceeds stock size (%d bytes)'
+              % (len(lk.contents), original_size))
+
     lk.save(args.output if args.output else ('%s-patched.bin' % device))
 
     # Verify what actually landed on disk, since the header is what decides

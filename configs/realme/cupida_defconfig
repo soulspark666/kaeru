@@ -30,12 +30,11 @@ CONFIG_THREAD_RESUME_ADDRESS=0x4822C6AC
 CONFIG_THREAD_SUPPORT=y
 CONFIG_VIDEO_PRINTF_ADDRESS=0x48248D0C
 CONFIG_FASTBOOT_MEM_COMMAND=n
-# Stage1 storage hooks. stageone is unusable on this device (see the
-# prefetch-abort note in the knowledge base), and nothing in the kaeru
-# payload reads these, but they are `hex` with no default, so leaving them
-# unset makes silentoldconfig prompt and abort. Placeholders keep
-# `make cupida_defconfig && make kaeru` reproducible from a clean tree.
-CONFIG_INIT_STORAGE_CALLER=0x0
-CONFIG_INIT_STORAGE_ADDRESS=0x0
-CONFIG_PARTITION_READ_ADDRESS=0x0
-CONFIG_PARTITION_GET_SIZE_BY_NAME_ADDRESS=0x0
+# Stage1 storage hooks, resolved from the stock cupida LK image:
+#   init_storage @ 0x48203850, called from platform_init at 0x48203A22
+#   partition_read @ 0x48265F54
+#   partition_get_size_by_name @ 0x48264C30
+CONFIG_INIT_STORAGE_CALLER=0x48203A22
+CONFIG_INIT_STORAGE_ADDRESS=0x48203850
+CONFIG_PARTITION_READ_ADDRESS=0x48265F54
+CONFIG_PARTITION_GET_SIZE_BY_NAME_ADDRESS=0x48264C30
