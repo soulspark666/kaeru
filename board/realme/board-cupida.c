@@ -55,6 +55,47 @@
 // Do NOT edit the four .rodata strings in place. They are selected by pointer, and
 // overwriting them previously caused Tier9 boot-loops.
 
+#define LK_DTBO_IMG_AUTH_REQUIRED_CALL 0x48234858
+#define LK_IMG_AUTH_REQUIRED_ADDR      0x4821BA18
+#define LK_GET_SBOOT_STATE_ADDR        0x48285D74
+#define LK_SECCFG_INIT_ADDR            0x48286B2C
+#define LK_SECCFG_PTR_ADDR             0x4836D0E4
+#define LK_SECCFG_LOCK_STATE_OFFSET    0x0C
+#define LK_DTBO_UNLOCKED_SBOOT_STATE   0x1
+
+// load_dtbo_buffer_by_name calls img_auth_required(policy_idx) at
+// 0x48234858 and only takes its raw-DTBO path when the result is zero.
+// That path already handles Android DTBO (big-endian magic 0xd7b7ab1e,
+// big-endian total_size, total_size < 0x8000001) and passes the buffer
+// starting at the magic to parse_dtbo_tbl.
+//
+// The default security policy still demands SBC authentication for dtbo
+// on an unlocked device (sboot_state=1, lock_state=3), which makes a raw
+// DTBO fail with 0x7027. Skip only that dtbo auth gate when the device is
+// actually unlocked; otherwise keep the stock policy result (and its MTK
+// SBC verification) untouched.
+//
+// Read the real lock state directly because spoof patch 1 below replaces
+// seccfg_get_lock_state (0x48286B68) while spoofing is enabled. The state
+// we read is the same seccfg field get_vfy_policy consumes.
+static uint32_t dtbo_img_auth_required(uint32_t policy_idx) {
+    uint32_t sboot_state = 0;
+    uint32_t lock_state = LKS_LOCK;
+
+    ((int (*)(uint32_t *))(LK_GET_SBOOT_STATE_ADDR | 1))(&sboot_state);
+
+    if (((int (*)(void))(LK_SECCFG_INIT_ADDR | 1))() == 0) {
+        uint32_t seccfg = *(volatile uint32_t *)LK_SECCFG_PTR_ADDR;
+        if (seccfg)
+            lock_state = *(volatile uint32_t *)(seccfg + LK_SECCFG_LOCK_STATE_OFFSET);
+    }
+
+    if (sboot_state == LK_DTBO_UNLOCKED_SBOOT_STATE && lock_state == LKS_UNLOCK)
+        return 0;
+
+    return ((uint32_t (*)(uint32_t))(LK_IMG_AUTH_REQUIRED_ADDR | 1))(policy_idx);
+}
+
 void board_early_init(void) {
     printf("Entering early init for Realme X7 Max 5G (cupida)\n");
 }
@@ -63,6 +104,10 @@ void board_late_init(void) {
     printf("Entering late init for Realme X7 Max 5G (cupida)\n");
 
     fastboot_register("oem bldr_spoof", cmd_spoof_bootloader_lock, 1);
+
+    // Must run regardless of spoofing: an unlocked device has to boot a
+    // raw custom dtbo even when lock-state spoofing is disabled.
+    PATCH_CALL(LK_DTBO_IMG_AUTH_REQUIRED_CALL, (void *)dtbo_img_auth_required, TARGET_THUMB);
 
     if (!is_spoofing_enabled())
         return;
