@@ -7,6 +7,7 @@
 #include <board_ops.h>
 #include <lib/spoof.h>
 #include <arch/arm.h>
+#include <wdt/mtk_wdt.h>
 
 // Bootloader lock spoofing, added on top of the init-only baseline.
 //
@@ -15,9 +16,9 @@
 //   2. LK's own AVB gate is neutralised so the locked report does not make
 //      it demand image authentication (which a patched LK cannot pass).
 //
-// The fastboot menu thread and the orange-state FORCE_RETURN/NOP patches
-// remain excluded; they grew the payload to 11952 bytes and v15 stalled in
-// PMIC init on the way in.
+// The custom fastboot menu is installed from board_late_init() only when
+// the bootloader was entered in fastboot mode, matching the other MediaTek
+// Realme/LK targets.
 //
 // --- androidboot.verifiedbootstate ----------------------------------------
 //
@@ -96,6 +97,122 @@ static uint32_t dtbo_img_auth_required(uint32_t policy_idx) {
     return ((uint32_t (*)(uint32_t))(LK_IMG_AUTH_REQUIRED_ADDR | 1))(policy_idx);
 }
 
+// --- Custom fastboot menu ------------------------------------------------
+//
+// Stock cupida LK only draws "[Fastboot Mode]" and waits for USB commands.
+// Spawn a small polled menu when booted into fastboot so the keys can also
+// continue to system, reboot to recovery, or power off the device, like the
+// other Realme/MediaTek kaeru targets.
+//
+// Addresses resolved from the stock cupida LK image:
+//   0x48249090  video_clean_screen()
+//   0x48249078  video_get_rows()
+//   0x48248E24  video_set_cursor(row, col)
+//   0x48205EC8  mt_disp_show_boot_logo()
+//   0x4826DB48  mdelay(ms)  (thunk to 0x4826DB2C)
+//   0x482326BC  stock fastboot "continue" command handler
+//   0x482328F8  stock fastboot "reboot-recovery" command handler
+//   0x4822017C  mt_power_off() (new PMIC shutdown routine)
+
+#define FB_MENU_VOLUME_UP   17
+#define FB_MENU_VOLUME_DOWN 1
+#define FB_MENU_POWER_KEY   8
+
+static void fb_video_clean_screen(void) {
+    ((void (*)(void))(0x48249090 | 1))();
+}
+
+static int fb_video_get_rows(void) {
+    return ((int (*)(void))(0x48249078 | 1))();
+}
+
+static void fb_video_set_cursor(int row, int col) {
+    ((void (*)(int, int))(0x48248E24 | 1))(row, col);
+}
+
+static void fb_mt_disp_show_boot_logo(void) {
+    ((void (*)(void))(0x48205EC8 | 1))();
+}
+
+static void fb_mdelay(unsigned long msecs) {
+    ((void (*)(unsigned long))(0x4826DB48 | 1))(msecs);
+}
+
+static void fb_cmd_continue(void) {
+    ((void (*)(void))(0x482326BC | 1))();
+}
+
+static void fb_cmd_reboot_recovery(void) {
+    ((void (*)(void))(0x482328F8 | 1))();
+}
+
+static void fb_mt_power_off(void) {
+    ((void (*)(void))(0x4822017C | 1))();
+}
+
+static void fb_show_basic_menu(void) {
+    fb_video_clean_screen();
+    fb_mt_disp_show_boot_logo();
+    fb_video_set_cursor(fb_video_get_rows() / 2, 0);
+    video_printf("========= Fastboot Mode ========= \n");
+    video_printf("--------------------------------- \n");
+    video_printf("Volume UP   - Continue to System  \n");
+    video_printf("Volume Down - Reboot to Recovery  \n");
+    video_printf("Power Key   - Turn OFF Device     \n");
+    video_printf("--------------------------------- \n");
+    video_printf("\n");
+}
+
+static int fb_menu_thread(void *arg) {
+    (void)arg;
+
+    mtk_wdt_disable();
+    fb_show_basic_menu();
+    fb_mdelay(2500);
+
+    for (;;) {
+        if (mtk_detect_key(FB_MENU_VOLUME_UP)) {
+            fb_video_clean_screen();
+            fb_mdelay(50);
+            fb_video_set_cursor(fb_video_get_rows() / 2, 0);
+            video_printf("Booting to system... Please Wait\n");
+            fb_cmd_continue();
+        } else if (mtk_detect_key(FB_MENU_VOLUME_DOWN)) {
+            fb_video_clean_screen();
+            fb_mdelay(50);
+            fb_video_set_cursor(fb_video_get_rows() / 2, 0);
+            video_printf("Rebooting to Recovery... Please Wait\n");
+            fb_mdelay(1500);
+            fb_cmd_reboot_recovery();
+        } else if (mtk_detect_key(FB_MENU_POWER_KEY)) {
+            fb_video_clean_screen();
+            fb_mdelay(50);
+            fb_video_set_cursor(fb_video_get_rows() / 2, 0);
+            video_printf("Turning OFF... Please Wait\n");
+            fb_mdelay(1500);
+            fb_mt_power_off();
+        } else {
+            fb_mdelay(50);
+        }
+    }
+
+    return 0;
+}
+
+static void fb_thread_inject(void) {
+#ifdef CONFIG_THREAD_SUPPORT
+    thread_t *thr = thread_create("kaeru_fbmenu", fb_menu_thread, NULL,
+                                  DEFAULT_PRIORITY, DEFAULT_STACK_SIZE);
+    if (!thr) {
+        video_printf("Can't create thread and you are in Fastboot mode now !\n");
+        return;
+    }
+    thread_resume(thr);
+#else
+    video_printf("Thread skipped and you are in Fastboot mode now !\n");
+#endif
+}
+
 void board_early_init(void) {
     printf("Entering early init for Realme X7 Max 5G (cupida)\n");
 }
@@ -109,60 +226,62 @@ void board_late_init(void) {
     // raw custom dtbo even when lock-state spoofing is disabled.
     PATCH_CALL(LK_DTBO_IMG_AUTH_REQUIRED_CALL, (void *)dtbo_img_auth_required, TARGET_THUMB);
 
-    if (!is_spoofing_enabled())
-        return;
+    if (is_spoofing_enabled()) {
+        printf("Kaeru: bootloader lock spoofing enabled.\n");
 
-    printf("Kaeru: bootloader lock spoofing enabled.\n");
+        // --- 1. Report LKS_LOCK to TEE/Keymaster -------------------------
+        // seccfg_get_lock_state (0x48286B68), verified Thumb:
+        //   movs r1, #4    (0x2104) LKS_LOCK
+        //   str  r1, [r0]  (0x6001) *lock_state = 4
+        //   movs r0, #0    (0x2000) return 0 / SUCCESS
+        //   bx   lr        (0x4770)
+        PATCH_MEM(0x48286B68, 0x2104, 0x6001, 0x2000, 0x4770);
 
-    // --- 1. Report LKS_LOCK to TEE/Keymaster -------------------------
-    // seccfg_get_lock_state (0x48286B68), verified Thumb:
-    //   movs r1, #4    (0x2104) LKS_LOCK
-    //   str  r1, [r0]  (0x6001) *lock_state = 4
-    //   movs r0, #0    (0x2000) return 0 / SUCCESS
-    //   bx   lr        (0x4770)
-    PATCH_MEM(0x48286B68, 0x2104, 0x6001, 0x2000, 0x4770);
+        // --- 2. Stop LK from enforcing AVB because of that lock state ----
+        // Reporting LKS_LOCK makes LK demand image authentication, which a
+        // patched LK cannot satisfy. v18 died here:
+        //   [SEC_POLICY] lock_state = 0x4
+        //   [avb] img_auth_required = 1
+        //   ERROR: vbmeta: Public key used to sign data rejected.
+        //   panic ... ASSERT at boot_info.c:617: g_boot_info.hdr_loaded
+        //
+        // FUN_48274E70 computes img_auth_required from get_vfy_policy and
+        // prints it. Its only two callers are 0x48275012 and 0x482752A6.
+        // The consumer normalises the result immediately:
+        //   0x48275012: bl   0x48274E70
+        //   0x48275016: clz  r6, r0
+        //   0x4827501C: lsrs r6, r6, #5
+        // clz(x)>=26 for every x!=0, so (clz(x)>>5)&1 is 1 only when x==0.
+        // r6 is therefore "auth not required". Replacing the call with
+        // "movs r0, #0" (0x2000) makes r6 = 1 unconditionally, so LK loads
+        // boot/recovery without verifying vbmeta, while patch 1 above still
+        // reports lock_state 0x4 to TEE.
+        //
+        // The bl is two halfwords (0xF7FF 0xFF2D). v19 wrote only the first
+        // one, so 0xFF2D survived and desynced the stream into a bogus
+        // vpmin.u32 + bge.w; LK hung at the realme logo instead. Both
+        // halfwords must be replaced, hence the trailing nop.
+        PATCH_MEM(0x48275012, 0x2000, 0xBF00);
 
-    // --- 2. Stop LK from enforcing AVB because of that lock state ----
-    // Reporting LKS_LOCK makes LK demand image authentication, which a
-    // patched LK cannot satisfy. v18 died here:
-    //   [SEC_POLICY] lock_state = 0x4
-    //   [avb] img_auth_required = 1
-    //   ERROR: vbmeta: Public key used to sign data rejected.
-    //   panic ... ASSERT at boot_info.c:617: g_boot_info.hdr_loaded
-    //
-    // FUN_48274E70 computes img_auth_required from get_vfy_policy and
-    // prints it. Its only two callers are 0x48275012 and 0x482752A6.
-    // The consumer normalises the result immediately:
-    //   0x48275012: bl   0x48274E70
-    //   0x48275016: clz  r6, r0
-    //   0x4827501C: lsrs r6, r6, #5
-    // clz(x)>=26 for every x!=0, so (clz(x)>>5)&1 is 1 only when x==0.
-    // r6 is therefore "auth not required". Replacing the call with
-    // "movs r0, #0" (0x2000) makes r6 = 1 unconditionally, so LK loads
-    // boot/recovery without verifying vbmeta, while patch 1 above still
-    // reports lock_state 0x4 to TEE.
-    //
-    // The bl is two halfwords (0xF7FF 0xFF2D). v19 wrote only the first
-    // one, so 0xFF2D survived and desynced the stream into a bogus
-    // vpmin.u32 + bge.w; LK hung at the realme logo instead. Both
-    // halfwords must be replaced, hence the trailing nop.
-    PATCH_MEM(0x48275012, 0x2000, 0xBF00);
+        // --- 3. Report unlocked state to the kernel cmdline ------------------
+        // 0x4825D014 is `ldr r3, [r3, #0]` inside the androidboot.verifiedbootstate
+        // dispatch at 0x4825D00C. It loads the state index that the tbb table at
+        // 0x4825D01E then selects:
+        //   0 -> green   1 -> yellow   2 -> orange   3 -> red
+        // v21 wrote movs r3, #0 here, which is green — the state this device is
+        // already in, so it looked like a no-op. Orange is index 2. The `cmp r3,#3`
+        // / `bhi` guard at 0x4825D016 is untouched and index 2 passes it.
+        //
+        // The state global's __add_pc literal 0x0010FE78 appears at exactly one
+        // place in the image (0x4825D054), so this function is its only reader and
+        // forcing the index cannot desynchronise another subsystem.
+        //
+        // This is independent of patch 1: the lock_state spoof goes to TEE/Keymaster,
+        // this only changes the string the kernel sees. Unlocked devices report
+        // orange, so 2 is also the semantically correct value.
+        PATCH_MEM(0x4825D014, 0x2302);
+    }
 
-    // --- 3. Report unlocked state to the kernel cmdline ------------------
-    // 0x4825D014 is `ldr r3, [r3, #0]` inside the androidboot.verifiedbootstate
-    // dispatch at 0x4825D00C. It loads the state index that the tbb table at
-    // 0x4825D01E then selects:
-    //   0 -> green   1 -> yellow   2 -> orange   3 -> red
-    // v21 wrote movs r3, #0 here, which is green — the state this device is
-    // already in, so it looked like a no-op. Orange is index 2. The `cmp r3,#3`
-    // / `bhi` guard at 0x4825D016 is untouched and index 2 passes it.
-    //
-    // The state global's __add_pc literal 0x0010FE78 appears at exactly one
-    // place in the image (0x4825D054), so this function is its only reader and
-    // forcing the index cannot desynchronise another subsystem.
-    //
-    // This is independent of patch 1: the lock_state spoof goes to TEE/Keymaster,
-    // this only changes the string the kernel sees. Unlocked devices report
-    // orange, so 2 is also the semantically correct value.
-    PATCH_MEM(0x4825D014, 0x2302);
+    if (get_bootmode() == BOOTMODE_FASTBOOT)
+        fb_thread_inject();
 }
