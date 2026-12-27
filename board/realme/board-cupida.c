@@ -11,10 +11,23 @@
 
 // Bootloader lock spoofing, added on top of the init-only baseline.
 //
-// Two runtime patches, both gated behind is_spoofing_enabled():
+// Runtime patches, all gated behind is_spoofing_enabled():
 //   1. seccfg_get_lock_state reports LKS_LOCK to TEE/Keymaster.
 //   2. LK's own AVB gate is neutralised so the locked report does not make
 //      it demand image authentication (which a patched LK cannot pass).
+//   3. androidboot.verifiedbootstate is forced to orange for the kernel.
+//
+// platform_init() runs the DTBO/AVB security flow before its own ENV init
+// call (0x48203B84), and the env-init-done printf is after that. Waiting for
+// the stock env init would therefore apply the spoofing patches too late.
+// stage1 has already initialized storage, so board_early_init() runs the
+// stock ENV init early and NOPs the later duplicate call. That keeps the
+// stock env parsing/checksum semantics while making get_env() usable before
+// platform_init() runs.
+//
+// The DTBO auth bypass is not env-gated and must be installed from
+// board_early_init(): the stock platform_init() path loads and authenticates
+// dtbo before ENV init even runs, so installing it later would be too late.
 //
 // The custom fastboot menu is installed from board_late_init() only when
 // the bootloader was entered in fastboot mode, matching the other MediaTek
@@ -50,7 +63,7 @@
 // cannot desynchronise any other consumer. The cmp/bhi guard is left intact and
 // index 2 passes it.
 //
-// Deliberately applied as patch 3 in board_late_init below:
+// Deliberately applied as patch 3 in apply_spoof_patches() below:
 //   PATCH_MEM(0x4825D014, 0x2302);
 //
 // Do NOT edit the four .rodata strings in place. They are selected by pointer, and
@@ -63,6 +76,8 @@
 #define LK_SECCFG_PTR_ADDR             0x4836D0E4
 #define LK_SECCFG_LOCK_STATE_OFFSET    0x0C
 #define LK_DTBO_UNLOCKED_SBOOT_STATE   0x1
+#define LK_ENV_INIT_ADDR               0x48264D60
+#define LK_ENV_INIT_CALL               0x48203B84
 
 // load_dtbo_buffer_by_name calls img_auth_required(policy_idx) at
 // 0x48234858 and only takes its raw-DTBO path when the result is zero.
@@ -213,74 +228,90 @@ static void fb_thread_inject(void) {
 #endif
 }
 
+// Applies the env-gated spoofing patches before platform_init() starts its
+// security/AVB flow. get_env() is usable because board_early_init() has
+// already run the stock ENV init.
+static void apply_spoof_patches(void) {
+    printf("Kaeru: bootloader lock spoofing enabled.\n");
+
+    // --- 1. Report LKS_LOCK to TEE/Keymaster -------------------------
+    // seccfg_get_lock_state (0x48286B68), verified Thumb:
+    //   movs r1, #4    (0x2104) LKS_LOCK
+    //   str  r1, [r0]  (0x6001) *lock_state = 4
+    //   movs r0, #0    (0x2000) return 0 / SUCCESS
+    //   bx   lr        (0x4770)
+    PATCH_MEM(0x48286B68, 0x2104, 0x6001, 0x2000, 0x4770);
+
+    // --- 2. Stop LK from enforcing AVB because of that lock state ----
+    // Reporting LKS_LOCK makes LK demand image authentication, which a
+    // patched LK cannot satisfy. v18 died here:
+    //   [SEC_POLICY] lock_state = 0x4
+    //   [avb] img_auth_required = 1
+    //   ERROR: vbmeta: Public key used to sign data rejected.
+    //   panic ... ASSERT at boot_info.c:617: g_boot_info.hdr_loaded
+    //
+    // FUN_48274E70 computes img_auth_required from get_vfy_policy and
+    // prints it. Its only two callers are 0x48275012 and 0x482752A6.
+    // The consumer normalises the result immediately:
+    //   0x48275012: bl   0x48274E70
+    //   0x48275016: clz  r6, r0
+    //   0x4827501C: lsrs r6, r6, #5
+    // clz(x)>=26 for every x!=0, so (clz(x)>>5)&1 is 1 only when x==0.
+    // r6 is therefore "auth not required". Replacing the call with
+    // "movs r0, #0" (0x2000) makes r6 = 1 unconditionally, so LK loads
+    // boot/recovery without verifying vbmeta, while patch 1 above still
+    // reports lock_state 0x4 to TEE.
+    //
+    // The bl is two halfwords (0xF7FF 0xFF2D). v19 wrote only the first
+    // one, so 0xFF2D survived and desynced the stream into a bogus
+    // vpmin.u32 + bge.w; LK hung at the realme logo instead. Both
+    // halfwords must be replaced, hence the trailing nop.
+    PATCH_MEM(0x48275012, 0x2000, 0xBF00);
+
+    // --- 3. Report unlocked state to the kernel cmdline ------------------
+    // 0x4825D014 is `ldr r3, [r3, #0]` inside the androidboot.verifiedbootstate
+    // dispatch at 0x4825D00C. It loads the state index that the tbb table at
+    // 0x4825D01E then selects:
+    //   0 -> green   1 -> yellow   2 -> orange   3 -> red
+    // v21 wrote movs r3, #0 here, which is green — the state this device is
+    // already in, so it looked like a no-op. Orange is index 2. The `cmp r3,#3`
+    // / `bhi` guard at 0x4825D016 is untouched and index 2 passes it.
+    //
+    // The state global's __add_pc literal 0x0010FE78 appears at exactly one
+    // place in the image (0x4825D054), so this function is its only reader and
+    // forcing the index cannot desynchronise another subsystem.
+    //
+    // This is independent of patch 1: the lock_state spoof goes to TEE/Keymaster,
+    // this only changes the string the kernel sees. Unlocked devices report
+    // orange, so 2 is also the semantically correct value.
+    PATCH_MEM(0x4825D014, 0x2302);
+}
+
 void board_early_init(void) {
     printf("Entering early init for Realme X7 Max 5G (cupida)\n");
+
+    // Must run regardless of spoofing: an unlocked device has to boot a
+    // raw custom dtbo even when lock-state spoofing is disabled.
+    // Installed here because platform_init() loads dtbo before late init.
+    PATCH_CALL(LK_DTBO_IMG_AUTH_REQUIRED_CALL, (void *)dtbo_img_auth_required, TARGET_THUMB);
+
+    // Initialise the environment now (storage is ready from stage1) so
+    // is_spoofing_enabled() works before platform_init()'s AVB flow. Skip
+    // the stock call at 0x48203B84 so it does not run a second time.
+    ((void (*)(void))(LK_ENV_INIT_ADDR | 1))();
+    PATCH_MEM(LK_ENV_INIT_CALL, 0xBF00, 0xBF00);
+
+    if (is_spoofing_enabled()) {
+        apply_spoof_patches();
+    } else {
+        printf("Kaeru: bootloader lock spoofing disabled.\n");
+    }
 }
 
 void board_late_init(void) {
     printf("Entering late init for Realme X7 Max 5G (cupida)\n");
 
     fastboot_register("oem bldr_spoof", cmd_spoof_bootloader_lock, 1);
-
-    // Must run regardless of spoofing: an unlocked device has to boot a
-    // raw custom dtbo even when lock-state spoofing is disabled.
-    PATCH_CALL(LK_DTBO_IMG_AUTH_REQUIRED_CALL, (void *)dtbo_img_auth_required, TARGET_THUMB);
-
-    if (is_spoofing_enabled()) {
-        printf("Kaeru: bootloader lock spoofing enabled.\n");
-
-        // --- 1. Report LKS_LOCK to TEE/Keymaster -------------------------
-        // seccfg_get_lock_state (0x48286B68), verified Thumb:
-        //   movs r1, #4    (0x2104) LKS_LOCK
-        //   str  r1, [r0]  (0x6001) *lock_state = 4
-        //   movs r0, #0    (0x2000) return 0 / SUCCESS
-        //   bx   lr        (0x4770)
-        PATCH_MEM(0x48286B68, 0x2104, 0x6001, 0x2000, 0x4770);
-
-        // --- 2. Stop LK from enforcing AVB because of that lock state ----
-        // Reporting LKS_LOCK makes LK demand image authentication, which a
-        // patched LK cannot satisfy. v18 died here:
-        //   [SEC_POLICY] lock_state = 0x4
-        //   [avb] img_auth_required = 1
-        //   ERROR: vbmeta: Public key used to sign data rejected.
-        //   panic ... ASSERT at boot_info.c:617: g_boot_info.hdr_loaded
-        //
-        // FUN_48274E70 computes img_auth_required from get_vfy_policy and
-        // prints it. Its only two callers are 0x48275012 and 0x482752A6.
-        // The consumer normalises the result immediately:
-        //   0x48275012: bl   0x48274E70
-        //   0x48275016: clz  r6, r0
-        //   0x4827501C: lsrs r6, r6, #5
-        // clz(x)>=26 for every x!=0, so (clz(x)>>5)&1 is 1 only when x==0.
-        // r6 is therefore "auth not required". Replacing the call with
-        // "movs r0, #0" (0x2000) makes r6 = 1 unconditionally, so LK loads
-        // boot/recovery without verifying vbmeta, while patch 1 above still
-        // reports lock_state 0x4 to TEE.
-        //
-        // The bl is two halfwords (0xF7FF 0xFF2D). v19 wrote only the first
-        // one, so 0xFF2D survived and desynced the stream into a bogus
-        // vpmin.u32 + bge.w; LK hung at the realme logo instead. Both
-        // halfwords must be replaced, hence the trailing nop.
-        PATCH_MEM(0x48275012, 0x2000, 0xBF00);
-
-        // --- 3. Report unlocked state to the kernel cmdline ------------------
-        // 0x4825D014 is `ldr r3, [r3, #0]` inside the androidboot.verifiedbootstate
-        // dispatch at 0x4825D00C. It loads the state index that the tbb table at
-        // 0x4825D01E then selects:
-        //   0 -> green   1 -> yellow   2 -> orange   3 -> red
-        // v21 wrote movs r3, #0 here, which is green — the state this device is
-        // already in, so it looked like a no-op. Orange is index 2. The `cmp r3,#3`
-        // / `bhi` guard at 0x4825D016 is untouched and index 2 passes it.
-        //
-        // The state global's __add_pc literal 0x0010FE78 appears at exactly one
-        // place in the image (0x4825D054), so this function is its only reader and
-        // forcing the index cannot desynchronise another subsystem.
-        //
-        // This is independent of patch 1: the lock_state spoof goes to TEE/Keymaster,
-        // this only changes the string the kernel sees. Unlocked devices report
-        // orange, so 2 is also the semantically correct value.
-        PATCH_MEM(0x4825D014, 0x2302);
-    }
 
     if (get_bootmode() == BOOTMODE_FASTBOOT)
         fb_thread_inject();
