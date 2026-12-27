@@ -16,6 +16,12 @@
 //   2. LK's own AVB gate is neutralised so the locked report does not make
 //      it demand image authentication (which a patched LK cannot pass).
 //   3. androidboot.verifiedbootstate is forced to orange for the kernel.
+//   4. Fastboot security/unlock gates and download policy are relaxed so
+//      fastboot remains usable while the spoofed state reports locked.
+//
+// Boot warning patches are unconditional: the orange-state helper and the
+// dm-verity corruption warning are visual-only and otherwise add a 5-second
+// delay/prompt on unlocked/custom boot setups.
 //
 // platform_init() runs the DTBO/AVB security flow before its own ENV init
 // call (0x48203B84), and the env-init-done printf is after that. Waiting for
@@ -71,6 +77,12 @@
 
 #define LK_DTBO_IMG_AUTH_REQUIRED_CALL 0x48234858
 #define LK_IMG_AUTH_REQUIRED_ADDR      0x4821BA18
+#define LK_IMG_AUTH_REQUIRED_CALL2     0x482752A6
+#define LK_DL_POLICY_ADDR              0x4821BA24
+#define LK_FASTBOOT_CMD_GATE           0x48231584
+#define LK_FASTBOOT_FAIL_SECURITY      0x482315EE
+#define LK_FASTBOOT_FAIL_LOCKED        0x482315FA
+#define LK_FASTBOOT_UNLOCK_VERIFY      0x48247FA0
 #define LK_GET_SBOOT_STATE_ADDR        0x48285D74
 #define LK_SECCFG_INIT_ADDR            0x48286B2C
 #define LK_SECCFG_PTR_ADDR             0x4836D0E4
@@ -78,6 +90,8 @@
 #define LK_DTBO_UNLOCKED_SBOOT_STATE   0x1
 #define LK_ENV_INIT_ADDR               0x48264D60
 #define LK_ENV_INIT_CALL               0x48203B84
+#define LK_ORANGE_WARNING_ADDR         0x4825CE94
+#define LK_DM_VERITY_WARNING_ADDR      0x48274D78
 
 // load_dtbo_buffer_by_name calls img_auth_required(policy_idx) at
 // 0x48234858 and only takes its raw-DTBO path when the result is zero.
@@ -171,6 +185,7 @@ static void fb_show_basic_menu(void) {
     fb_video_set_cursor(fb_video_get_rows() / 2, 0);
     video_printf("========= Fastboot Mode ========= \n");
     video_printf("--------------------------------- \n");
+    video_printf("BL Spoof    - %s\n", is_spoofing_enabled() ? "Enabled" : "Disabled");
     video_printf("Volume UP   - Continue to System  \n");
     video_printf("Volume Down - Reboot to Recovery  \n");
     video_printf("Power Key   - Turn OFF Device     \n");
@@ -252,7 +267,7 @@ static void apply_spoof_patches(void) {
     //
     // FUN_48274E70 computes img_auth_required from get_vfy_policy and
     // prints it. Its only two callers are 0x48275012 and 0x482752A6.
-    // The consumer normalises the result immediately:
+    // The consumer normalises the first result immediately:
     //   0x48275012: bl   0x48274E70
     //   0x48275016: clz  r6, r0
     //   0x4827501C: lsrs r6, r6, #5
@@ -262,11 +277,16 @@ static void apply_spoof_patches(void) {
     // boot/recovery without verifying vbmeta, while patch 1 above still
     // reports lock_state 0x4 to TEE.
     //
+    // Patch the second caller as well; it checks the result for zero, so
+    // leaving it stock sends the spoofed path into the auth-required
+    // rollback flow after the boot state turns green.
+    //
     // The bl is two halfwords (0xF7FF 0xFF2D). v19 wrote only the first
     // one, so 0xFF2D survived and desynced the stream into a bogus
     // vpmin.u32 + bge.w; LK hung at the realme logo instead. Both
     // halfwords must be replaced, hence the trailing nop.
     PATCH_MEM(0x48275012, 0x2000, 0xBF00);
+    PATCH_MEM(LK_IMG_AUTH_REQUIRED_CALL2, 0x2000, 0xBF00);
 
     // --- 3. Report unlocked state to the kernel cmdline ------------------
     // 0x4825D014 is `ldr r3, [r3, #0]` inside the androidboot.verifiedbootstate
@@ -285,6 +305,41 @@ static void apply_spoof_patches(void) {
     // this only changes the string the kernel sees. Unlocked devices report
     // orange, so 2 is also the semantically correct value.
     PATCH_MEM(0x4825D014, 0x2302);
+
+    // --- 4. Keep fastboot usable while the spoofed state reports locked ---
+    // seccfg_get_lock_state is the common lock-state source in LK. Once it
+    // reports LKS_LOCK, LK's fastboot checks reject commands and may exit
+    // fastboot mode. Match the other Realme/Oppo LK targets:
+    //   - skip the BBK fastboot_unlock_verify check (0x48247FA0);
+    //   - bypass the fastboot command processor's security/locked branches
+    //     (0x48231494: branch at 0x48231584 straight to the handler setup,
+    //      and NOP the two fastboot_fail calls at 0x482315EE / 0x482315FA
+    //      for "not support on security" / "not allowed in locked state");
+    //   - force get_dl_policy (0x4821BA24) to return 0 so flashing is not
+    //     treated as download-forbidden while spoofed.
+    //
+    // Do not patch img_auth_required (0x4821BA18) itself: the DTBO helper
+    // above falls back to the stock policy for locked devices.
+    FORCE_RETURN(LK_FASTBOOT_UNLOCK_VERIFY, 0);
+    PATCH_MEM(LK_FASTBOOT_CMD_GATE, 0xE006);
+    NOP(LK_FASTBOOT_FAIL_SECURITY, 2);
+    NOP(LK_FASTBOOT_FAIL_LOCKED, 2);
+    FORCE_RETURN(LK_DL_POLICY_ADDR, 0);
+}
+
+// Visual-only warnings that otherwise add a 5-second delay/prompt on boot.
+// Keep these independent of lock-state spoofing.
+static void apply_boot_warning_patches(void) {
+    // 0x4825CFBC dispatches on the LK boot-state global; state 2 calls the
+    // helper at 0x4825CE94 to draw "Orange State", "Your device has been
+    // unlocked and can't be trusted", and wait 5000 ms. Make that helper
+    // return 0 so only orange is skipped (yellow/red paths are untouched).
+    FORCE_RETURN(LK_ORANGE_WARNING_ADDR, 0);
+
+    // 0x48274D78 draws "dm-verity corruption / Your device is corrupt" and
+    // waits up to 5 seconds for a key before powering off. It is visual-only
+    // here; match the other targets and skip it.
+    FORCE_RETURN(LK_DM_VERITY_WARNING_ADDR, 0);
 }
 
 void board_early_init(void) {
@@ -294,6 +349,8 @@ void board_early_init(void) {
     // raw custom dtbo even when lock-state spoofing is disabled.
     // Installed here because platform_init() loads dtbo before late init.
     PATCH_CALL(LK_DTBO_IMG_AUTH_REQUIRED_CALL, (void *)dtbo_img_auth_required, TARGET_THUMB);
+
+    apply_boot_warning_patches();
 
     // Initialise the environment now (storage is ready from stage1) so
     // is_spoofing_enabled() works before platform_init()'s AVB flow. Skip
@@ -311,6 +368,7 @@ void board_early_init(void) {
 void board_late_init(void) {
     printf("Entering late init for Realme X7 Max 5G (cupida)\n");
 
+    fastboot_publish("is-spoofing", is_spoofing_enabled() ? "1" : "0");
     fastboot_register("oem bldr_spoof", cmd_spoof_bootloader_lock, 1);
 
     if (get_bootmode() == BOOTMODE_FASTBOOT)
