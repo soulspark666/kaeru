@@ -6,6 +6,7 @@
 
 #include <board_ops.h>
 #include <lib/spoof.h>
+#include <lib/bootloader_message.h>
 #include <arch/arm.h>
 #include <wdt/mtk_wdt.h>
 
@@ -82,7 +83,6 @@
 #define LK_FASTBOOT_CMD_GATE           0x48231584
 #define LK_FASTBOOT_FAIL_SECURITY      0x482315EE
 #define LK_FASTBOOT_FAIL_LOCKED        0x482315FA
-#define LK_FASTBOOT_UNLOCK_VERIFY      0x48247FA0
 #define LK_GET_SBOOT_STATE_ADDR        0x48285D74
 #define LK_SECCFG_INIT_ADDR            0x48286B2C
 #define LK_SECCFG_PTR_ADDR             0x4836D0E4
@@ -92,6 +92,13 @@
 #define LK_ENV_INIT_CALL               0x48203B84
 #define LK_ORANGE_WARNING_ADDR         0x4825CE94
 #define LK_DM_VERITY_WARNING_ADDR      0x48274D78
+
+// Stock MTK partition API, already initialized by platform_init()/init_storage.
+// stage1 uses the same partition_read() to load kaeru from 'lk'. Use stock's
+// table instead of kaeru's GPT parser here because this device has 4096-byte
+// UFS logical blocks, while lib/storage's GPT parser assumes 512-byte blocks.
+#define LK_PARTITION_READ_ADDR         0x48265F54
+#define LK_PARTITION_WRITE_ADDR        0x482660A0
 
 // load_dtbo_buffer_by_name calls img_auth_required(policy_idx) at
 // 0x48234858 and only takes its raw-DTBO path when the result is zero.
@@ -309,18 +316,22 @@ static void apply_spoof_patches(void) {
     // --- 4. Keep fastboot usable while the spoofed state reports locked ---
     // seccfg_get_lock_state is the common lock-state source in LK. Once it
     // reports LKS_LOCK, LK's fastboot checks reject commands and may exit
-    // fastboot mode. Match the other Realme/Oppo LK targets:
-    //   - skip the BBK fastboot_unlock_verify check (0x48247FA0);
-    //   - bypass the fastboot command processor's security/locked branches
-    //     (0x48231494: branch at 0x48231584 straight to the handler setup,
-    //      and NOP the two fastboot_fail calls at 0x482315EE / 0x482315FA
-    //      for "not support on security" / "not allowed in locked state");
+    // fastboot mode. The checks live in the fastboot command processor:
+    //   - bypass its security/locked branches (0x48231494: branch at
+    //     0x48231584 straight to the handler setup, and NOP the two
+    //     fastboot_fail calls at 0x482315EE / 0x482315FA for "not support on
+    //     security" / "not allowed in locked state");
     //   - force get_dl_policy (0x4821BA24) to return 0 so flashing is not
     //     treated as download-forbidden while spoofed.
     //
     // Do not patch img_auth_required (0x4821BA18) itself: the DTBO helper
     // above falls back to the stock policy for locked devices.
-    FORCE_RETURN(LK_FASTBOOT_UNLOCK_VERIFY, 0);
+    //
+    // 0x48247FA0 must never be touched: it is the CCCI modem-load wrapper
+    // (logs "[ccci] using default loading method" or branches to the full
+    // loader at 0x48261204), not a fastboot unlock check. Forcing it to return
+    // leaves the modem image unloaded and kills all CCCI/mobile-network
+    // devices even though the Android system itself still boots.
     PATCH_MEM(LK_FASTBOOT_CMD_GATE, 0xE006);
     NOP(LK_FASTBOOT_FAIL_SECURITY, 2);
     NOP(LK_FASTBOOT_FAIL_LOCKED, 2);
@@ -365,8 +376,45 @@ void board_early_init(void) {
     }
 }
 
+// Android writes bootonce-bootloader to misc for adb reboot bootloader.
+// Stock cupida LK only checks boot-recovery, --reason= and boot-fastboot,
+// so pick up the fastboot-target AOSP commands here, before the stock boot
+// app runs, and consume the one-shot command.
+static bool handle_bootloader_message(void) {
+    static struct bootloader_message boot;
+
+    long read = ((long (*)(const char *, long long, void *, size_t))
+                 (LK_PARTITION_READ_ADDR | 1))("misc", 0, &boot, sizeof(boot));
+    if (read != (long)sizeof(boot)) {
+        printf("Failed to read misc bootloader message\n");
+        return false;
+    }
+
+    if (!strncasecmp(boot.command, "bootonce-bootloader", 19) ||
+        !strncasecmp(boot.command, "boot-bootloader", 15)) {
+        set_bootmode(BOOTMODE_FASTBOOT);
+        memset(boot.command, 0, sizeof(boot.command));
+
+        long written = ((long (*)(const char *, long long, void *, size_t))
+                        (LK_PARTITION_WRITE_ADDR | 1))("misc", 0, &boot,
+                                                       sizeof(boot));
+        if (written != (long)sizeof(boot))
+            printf("Failed to clear misc bootloader message\n");
+        return true;
+    }
+
+    if (!strncasecmp(boot.command, "fastboot_please", 15)) {
+        set_bootmode(BOOTMODE_FASTBOOT);
+        return true;
+    }
+
+    return false;
+}
+
 void board_late_init(void) {
     printf("Entering late init for Realme X7 Max 5G (cupida)\n");
+
+    handle_bootloader_message();
 
     fastboot_publish("is-spoofing", is_spoofing_enabled() ? "1" : "0");
     fastboot_register("oem bldr_spoof", cmd_spoof_bootloader_lock, 1);
